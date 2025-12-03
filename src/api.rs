@@ -91,14 +91,21 @@ impl<'w, 's, T: EasyP2PData> EasyP2P<'w, 's, T> {
         self.requests_w.write(EasyP2PTransportRequest::ExitLobby);
     }
     pub fn send_message_to_host(&mut self, text: String) {
-        let msg = P2PData::ClientLobbyChatMessage(text.clone(), NetworkedId::ClientId(0));
-        self.requests_w
-            .write(EasyP2PTransportRequest::SendToHost(msg, Reliability::Reliable));
+        let Some(local_player_id) = self.get_local_player_id() else {
+            return;
+        };
+        let msg = P2PData::ClientLobbyChatMessage(text.clone(), local_player_id);
+        self.requests_w.write(EasyP2PTransportRequest::SendToHost(
+            msg,
+            Reliability::Reliable,
+        ));
     }
     pub fn send_message_all(&mut self, text: String) {
         let msg: P2PData<T> = P2PData::ClientLobbyChatMessage(text.clone(), NetworkedId::Host);
-        self.requests_w
-            .write(EasyP2PTransportRequest::SendToAll(msg, Reliability::Reliable));
+        self.requests_w.write(EasyP2PTransportRequest::SendToAll(
+            msg,
+            Reliability::Reliable,
+        ));
     }
     pub fn send_inputs(&mut self, input: T::PlayerInputData) {
         let msg = P2PData::ClientInput(input.clone());
@@ -108,8 +115,10 @@ impl<'w, 's, T: EasyP2PData> EasyP2P<'w, 's, T> {
                 input,
             });
         } else {
-            self.requests_w
-                .write(EasyP2PTransportRequest::SendToHost(msg, Reliability::Unreliable));
+            self.requests_w.write(EasyP2PTransportRequest::SendToHost(
+                msg,
+                Reliability::Unreliable,
+            ));
         }
     }
     pub fn instantiate(&mut self, instantiation: T::Instantiations, transform: Transform) {
@@ -135,10 +144,10 @@ impl<'w, 's, T: EasyP2PData> EasyP2P<'w, 's, T> {
         if !self.state.is_host {
             return;
         }
-        self.requests_w
-            .write(EasyP2PTransportRequest::SendToAll(P2PData::HostDespawn(
-                uuid,
-            ), Reliability::Reliable));
+        self.requests_w.write(EasyP2PTransportRequest::SendToAll(
+            P2PData::HostDespawn(uuid),
+            Reliability::Reliable,
+        ));
         self.despawn_w.write(DespawnEntity(uuid));
     }
     pub fn get_instantiations(&mut self) -> Vec<InstantiationData<T::Instantiations>> {
@@ -214,7 +223,10 @@ impl<'w, 's, T: EasyP2PData> EasyP2P<'w, 's, T> {
             .children_q
             .iter_ancestors(entity)
             .find(|a| self.network_entities_q.contains(*a))?;
-        self.network_entities_q.get(ancestor).ok().map(|n| n.owner_id())
+        self.network_entities_q
+            .get(ancestor)
+            .ok()
+            .map(|n| n.owner_id())
     }
     pub fn inputs_belong_to_player(&self, entity: Entity, id: &NetworkedId) -> bool {
         let Some(ancestor) = self.get_closest_networked_id(entity) else {
