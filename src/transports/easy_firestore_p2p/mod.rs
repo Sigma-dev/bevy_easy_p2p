@@ -1,62 +1,46 @@
 use crate::schedules::{TransportHydrate, TransportProcess};
 use bevy::prelude::*;
-use bevy_webrtc::{ConnectionId, WebRtc, WebRtcPlugin};
+use matchbox_socket::MessageLoopFuture;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Headers, Request, RequestInit, RequestMode, Response};
 
+mod signaller;
 mod structs;
 mod systems;
+pub(crate) use signaller::FirestoreSignallerBuilder;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use signaller::write_kick;
 use structs::*;
 
-thread_local! {
-    pub(crate) static FIRESTORE_INBOX: RefCell<Vec<FirestoreInboxMessage>> = RefCell::new(Vec::new());
-}
-
-#[derive(Component, Copy, Clone)]
-struct NetConnection {
-    id: ConnectionId,
-}
-
-#[derive(Resource, Clone)]
+#[derive(Resource, Clone, Debug)]
 pub struct FirestoreConfig {
     pub project_id: String,
+    pub poll_interval_ms: f64,
+    pub host_accepting_joins: bool,
 }
 
 impl Default for FirestoreConfig {
     fn default() -> Self {
         Self {
             project_id: "p2p-relay".to_string(),
+            poll_interval_ms: 500.0,
+            host_accepting_joins: true,
         }
     }
 }
 
 #[derive(Resource, Default)]
-struct SignalingState {
-    room_code: String,
-    is_host: bool,
-    answered_clients: HashSet<String>,
-    joined_clients: HashSet<String>,
-    client_id: Option<String>,
-    client_answer_applied: bool,
-    offer_conn: Option<ConnectionId>,
-    host_connection_to_client_id: HashMap<u64, String>,
-    client_join_pending: bool,
-    // Track if client has emitted OnLobbyJoined/OnLobbyEntered
-    client_emitted_join: bool,
-}
-
-#[derive(Resource, Default)]
-struct FirestoreShared {
-    in_flight: bool,
-    next_allowed_fetch_at_ms: f64,
-    not_found_logged: bool,
-    room_exists: bool,
+pub(crate) struct FirestoreTransportState {
+    pub room_code: String,
+    pub is_host: bool,
+    pub client_emitted_join: bool,
+    pub host_peer_id: Option<matchbox_socket::PeerId>,
+    pub socket: Option<matchbox_socket::WebRtcSocket>,
+    pub polling_control: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 pub struct FirestoreP2PPlugin<Packet>(std::marker::PhantomData<Packet>);
@@ -73,15 +57,12 @@ where
 {
     fn build(&self, app: &mut App) {
         app.init_resource::<FirestoreConfig>()
-            .init_resource::<SignalingState>()
-            .init_resource::<FirestoreShared>()
-            .add_plugins(WebRtcPlugin)
+            .init_resource::<FirestoreTransportState>()
             .add_systems(TransportHydrate, systems::handle_webrtc_events::<Packet>)
             .add_systems(
                 TransportProcess,
                 systems::handle_transport_requests::<Packet>,
-            )
-            .add_systems(TransportHydrate, firestore_pump);
+            );
     }
 }
 
@@ -96,13 +77,7 @@ pub(crate) fn generate_room_code() -> String {
     out
 }
 
-pub(crate) fn gen_client_id_num() -> u64 {
-    // 53 bits of randomness via Math.random chunks
-    let a = (js_sys::Math::random() * (1u64 << 26) as f64).floor() as u64;
-    let b = (js_sys::Math::random() * (1u64 << 27) as f64).floor() as u64;
-    (a << 27) | b
-}
-
+#[allow(dead_code)]
 pub(crate) fn firestore_room_doc_url(cfg: &FirestoreConfig, room: &str) -> String {
     format!(
         "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents/rooms/{}",
@@ -110,14 +85,19 @@ pub(crate) fn firestore_room_doc_url(cfg: &FirestoreConfig, room: &str) -> Strin
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn firestore_patch_url(cfg: &FirestoreConfig, room: &str, mask: &str) -> String {
+    let encoded = js_sys::encode_uri_component(mask)
+        .as_string()
+        .unwrap_or_else(|| mask.to_string());
     format!(
         "{}?updateMask.fieldPaths={}",
         firestore_room_doc_url(cfg, room),
-        mask
+        encoded
     )
 }
 
+#[allow(dead_code)]
 pub(crate) async fn http_fetch_json<B: Serialize, R: DeserializeOwned>(
     method: &str,
     url: &str,
@@ -153,6 +133,7 @@ pub(crate) async fn http_fetch_json<B: Serialize, R: DeserializeOwned>(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) async fn ensure_room_exists(cfg: &FirestoreConfig, room: &str) {
     let url = firestore_room_doc_url(cfg, room);
     let body = FirestoreRoomDoc {
@@ -162,154 +143,29 @@ pub(crate) async fn ensure_room_exists(cfg: &FirestoreConfig, room: &str) {
     let _ = http_fetch_json::<_, serde_json::Value>("PATCH", &url, Some(&body)).await;
 }
 
-pub(crate) async fn write_offer(cfg: &FirestoreConfig, room: &str, client_id: &str, sdp: &str) {
-    let url = firestore_patch_url(cfg, room, "offers");
-    let mut map = HashMap::new();
-    map.insert(
-        client_id.to_string(),
-        FirestoreStringValue {
-            string_value: sdp.to_string(),
-        },
-    );
-
-    let body = FirestorePatchOffers {
-        fields: FirestoreOffersField {
-            offers: FirestoreMapValue {
-                map_value: FirestoreMapFields { fields: map },
-            },
-        },
-    };
-    let _ = http_fetch_json::<_, serde_json::Value>("PATCH", &url, Some(&body)).await;
+#[allow(dead_code)]
+pub(crate) async fn read_room(cfg: &FirestoreConfig, room: &str) -> Option<FirestoreRoomDoc> {
+    http_fetch_json::<(), FirestoreRoomDoc>("GET", &firestore_room_doc_url(cfg, room), None).await
 }
 
-pub(crate) async fn write_answer(cfg: &FirestoreConfig, room: &str, client_id: &str, sdp: &str) {
-    let url = firestore_patch_url(cfg, room, "answers");
-    let mut map = HashMap::new();
-    map.insert(
-        client_id.to_string(),
-        FirestoreStringValue {
-            string_value: sdp.to_string(),
-        },
-    );
-
-    let body = FirestorePatchAnswers {
-        fields: FirestoreAnswersField {
-            answers: FirestoreMapValue {
-                map_value: FirestoreMapFields { fields: map },
-            },
-        },
-    };
-    let _ = http_fetch_json::<_, serde_json::Value>("PATCH", &url, Some(&body)).await;
-}
-
-pub(crate) async fn read_room(cfg: &FirestoreConfig, room: &str) -> Option<FirestoreInboxMessage> {
-    match http_fetch_json::<(), FirestoreRoomDoc>("GET", &firestore_room_doc_url(cfg, room), None)
-        .await
-    {
-        Some(doc) => Some(FirestoreInboxMessage::Doc(doc)),
-        None => Some(FirestoreInboxMessage::RoomNotFound),
-    }
-}
-
+#[allow(dead_code)]
 pub(crate) fn now_ms() -> f64 {
     js_sys::Date::now()
 }
 
-fn firestore_pump(
-    mut sig: ResMut<SignalingState>,
-    cfg: Res<FirestoreConfig>,
-    mut webrtc: WebRtc,
-    mut shared: ResMut<FirestoreShared>,
-) {
-    if sig.room_code.is_empty() {
-        return;
+pub(crate) fn spawn_message_loop(fut: MessageLoopFuture) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = fut.await;
+        });
     }
-
-    let mut drained_msgs: Vec<FirestoreInboxMessage> = Vec::new();
-    FIRESTORE_INBOX.with(|inbox| {
-        let mut buf = inbox.borrow_mut();
-        drained_msgs.extend(buf.drain(..));
-    });
-    if !drained_msgs.is_empty() {
-        shared.in_flight = false;
-    }
-    for msg in drained_msgs {
-        match msg {
-            FirestoreInboxMessage::RoomCreated => {
-                shared.room_exists = true;
-            }
-            FirestoreInboxMessage::RoomNotFound => {
-                let now = now_ms();
-                if shared.next_allowed_fetch_at_ms < now + 1500.0 {
-                    shared.next_allowed_fetch_at_ms = now + 1500.0;
-                }
-                if !shared.not_found_logged {
-                    info!(
-                        "Room '{}' not found yet. Waiting for host...",
-                        sig.room_code
-                    );
-                    shared.not_found_logged = true;
-                }
-            }
-            FirestoreInboxMessage::Doc(doc) => {
-                apply_firestore_doc(&doc, &mut sig, &mut webrtc);
-                // If we are a client waiting to join and the room exists, create offer only.
-                // Delay emitting OnLobbyJoined/OnLobbyEntered until data channel opens.
-                if sig.client_join_pending && !sig.is_host {
-                    sig.client_join_pending = false;
-                    sig.client_emitted_join = false;
-                    let id = webrtc.create_offer();
-                    sig.offer_conn = Some(id);
-                }
-            }
-        }
-    }
-
-    let now = now_ms();
-    if shared.in_flight || now < shared.next_allowed_fetch_at_ms {
-        return;
-    }
-    if sig.is_host && !shared.room_exists {
-        return;
-    }
-    shared.in_flight = true;
-    shared.next_allowed_fetch_at_ms = now + 500.0;
-    let room = sig.room_code.clone();
-    let cfg_owned = cfg.clone();
-    wasm_bindgen_futures::spawn_local(async move {
-        if let Some(msg) = read_room(&cfg_owned, &room).await {
-            FIRESTORE_INBOX.with(|inbox| inbox.borrow_mut().push(msg));
-        } else {
-            // network error or something, maybe treat as not found or ignore
-            // currently ignoring
-            FIRESTORE_INBOX
-                .with(|inbox| inbox.borrow_mut().push(FirestoreInboxMessage::RoomNotFound));
-        }
-    });
-}
-
-fn apply_firestore_doc(doc: &FirestoreRoomDoc, sig: &mut SignalingState, webrtc: &mut WebRtc) {
-    if sig.is_host {
-        for (cid, val) in doc.fields.offers.map_value.fields.iter() {
-            if sig.answered_clients.contains(cid) {
-                continue;
-            }
-            let sdp = &val.string_value;
-            let id = webrtc.create_answer(sdp.to_string());
-            sig.answered_clients.insert(cid.clone());
-            sig.host_connection_to_client_id.insert(id.0, cid.clone());
-        }
-    } else if let Some(cid) = sig.client_id.clone() {
-        if !sig.client_answer_applied {
-            if let Some(val) = doc.fields.answers.map_value.fields.get(&cid) {
-                let sdp = &val.string_value;
-                if let Some(target) = sig.offer_conn {
-                    webrtc.accept_answer(target, sdp.to_string());
-                    sig.client_answer_applied = true;
-                } else {
-                    warn!("Received Firestore answer but no pending offer connection exists");
-                }
-            }
-        }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        bevy::tasks::IoTaskPool::get()
+            .spawn(async move {
+                let _ = fut.await;
+            })
+            .detach();
     }
 }
