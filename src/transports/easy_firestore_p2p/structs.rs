@@ -49,38 +49,18 @@ pub struct FirestoreRoomFields {
     pub offers: FirestoreMapValue<FirestoreStringValue>,
     #[serde(default)]
     pub answers: FirestoreMapValue<FirestoreStringValue>,
+    #[serde(default)]
+    pub peers: FirestoreMapValue<FirestoreStringValue>,
+    #[serde(default, rename = "hostId")]
+    pub host_id: FirestoreStringValue,
+    #[serde(default)]
+    pub signals: FirestoreMapValue<FirestoreMapValue<FirestoreStringValue>>,
+    #[serde(default)]
+    pub kicks: FirestoreMapValue<FirestoreStringValue>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct FirestoreRoomDoc {
     #[serde(default)]
     pub fields: FirestoreRoomFields,
-}
-
-// For patching offers/answers, we just need to match the structure
-#[derive(Serialize, Debug)]
-pub struct FirestorePatchOffers {
-    pub fields: FirestoreOffersField,
-}
-
-#[derive(Serialize, Debug)]
-pub struct FirestoreOffersField {
-    pub offers: FirestoreMapValue<FirestoreStringValue>,
-}
-
-#[derive(Serialize, Debug)]
-pub struct FirestorePatchAnswers {
-    pub fields: FirestoreAnswersField,
-}
-
-#[derive(Serialize, Debug)]
-pub struct FirestoreAnswersField {
-    pub answers: FirestoreMapValue<FirestoreStringValue>,
-}
-
-#[derive(Debug, Clone)]
-pub enum FirestoreInboxMessage {
-    Doc(FirestoreRoomDoc),
-    RoomCreated,
-    RoomNotFound,
 }
